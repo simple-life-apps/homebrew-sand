@@ -128,8 +128,9 @@ struct Runner: Sendable {
         )
         logRunOptions(name: name, options: runOptions)
         logger.info("boot VM \(name)")
+        let runSession: TartRunSession
         do {
-            try await tart.run(name: name, options: runOptions)
+            runSession = try await tart.run(name: name, options: runOptions)
         } catch {
             logger.error("tart run failed for \(name): \(String(describing: error))")
             await shutdownCoordinator.cleanup(reason: "tart run failed")
@@ -139,7 +140,7 @@ struct Runner: Sendable {
         logger.info("wait for VM IP")
         let ip: String
         do {
-            ip = try await resolveIP(name: name)
+            ip = try await resolveIP(name: name, session: runSession)
         } catch {
             logger.warning("resolve VM IP failed; scheduling restart: \(String(describing: error))")
             await scheduleRestart(reason: .ipNotReady)
@@ -148,7 +149,7 @@ struct Runner: Sendable {
         }
         logger.info("VM IP \(ip)")
         let ssh = SSHClient(processRunner: tart.processRunner, host: ip, config: vm.ssh)
-        guard await waitForSSH(ssh: ssh) else {
+        guard await waitForSSH(ssh: ssh, session: runSession) else {
             logger.debug("waitForSSH failed; scheduling restart")
             await scheduleRestart(reason: .sshNotReady)
             await shutdownCoordinator.cleanup(reason: "ssh not ready")
@@ -410,7 +411,7 @@ struct Runner: Sendable {
         }
     }
 
-    private func waitForSSH(ssh: SSHClient) async -> Bool {
+    private func waitForSSH(ssh: SSHClient, session: TartRunSession) async -> Bool {
         var attempt = 0
         var stoppedChecks = 0
         let maxRetries = ssh.config.connectMaxRetries
@@ -427,6 +428,10 @@ struct Runner: Sendable {
                 return false
             }
             attempt += 1
+            if let exit = await session.currentExit {
+                logger.warning("VM \(vmName) stopped while waiting for SSH (attempt \(attempt)): \(exit), restarting VM")
+                return false
+            }
             do {
                 let status = try await tart.status(name: vmName)
                 lastStatus = status
@@ -478,13 +483,16 @@ struct Runner: Sendable {
         }
     }
 
-    private func resolveIP(name: String) async throws -> String {
+    private func resolveIP(name: String, session: TartRunSession) async throws -> String {
         var attempt = 0
         while true {
             attempt += 1
             do {
                 logger.info("resolve VM IP (attempt \(attempt))")
-                return try await tart.ip(name: name, wait: 180)
+                return try await tart.ip(name: name, wait: 180, unlessExited: session)
+            } catch let error as TartError where error.isRunExited {
+                logger.error("resolve VM IP aborted: \(error)")
+                throw error
             } catch {
                 logger.warning("resolve VM IP failed (attempt \(attempt)): \(String(describing: error))")
                 do {

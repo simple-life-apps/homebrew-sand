@@ -21,7 +21,7 @@ final class MockProcessRunner: ProcessRunning, @unchecked Sendable {
         return results.removeFirst()
     }
 
-    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+    func start(executable: String, arguments: [String], environment: [String: String], outputHandler: ProcessOutputHandler?) throws -> ProcessHandle {
         startCalls.append(Call(executable: executable, arguments: arguments, wait: false))
         let result = startResults.isEmpty ? .success(ProcessResult(stdout: "", stderr: "", exitCode: 0)) : startResults.removeFirst()
         return ProcessHandle(
@@ -49,7 +49,7 @@ final class TartTests: XCTestCase {
         let runner = MockProcessRunner()
         let tart = makeTart(runner)
         try await tart.run(name: "ephemeral")
-        XCTAssertEqual(runner.calls.first, .init(executable: "tart", arguments: ["run", "ephemeral", "--no-graphics"], wait: false))
+        XCTAssertEqual(runner.startCalls.first, .init(executable: "tart", arguments: ["run", "ephemeral", "--no-graphics"], wait: false))
     }
 
     func testRunArgsWithOptions() async throws {
@@ -65,7 +65,7 @@ final class TartTests: XCTestCase {
             rootDiskOpts: "caching=cached,sync=none"
         )
         try await tart.run(name: "ephemeral", options: options)
-        XCTAssertEqual(runner.calls.first, .init(
+        XCTAssertEqual(runner.startCalls.first, .init(
             executable: "tart",
             arguments: ["run", "ephemeral", "--no-audio", "--no-clipboard",
                         "--root-disk-opts=caching=cached,sync=none", "--dir", "dir:/tmp/dir:ro"],

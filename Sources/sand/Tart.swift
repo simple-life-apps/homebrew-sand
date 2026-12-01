@@ -1,7 +1,102 @@
 import Foundation
 
-enum TartError: Error {
+enum TartError: Error, CustomStringConvertible {
     case emptyIP
+    case runExited(name: String, exit: TartRunExit)
+
+    var isRunExited: Bool {
+        if case .runExited = self {
+            return true
+        }
+        return false
+    }
+
+    var description: String {
+        switch self {
+        case .emptyIP:
+            return "tart ip returned no address"
+        case let .runExited(name, exit):
+            return "VM \(name) is not running: \(exit)"
+        }
+    }
+}
+
+struct TartRunExit: Sendable, CustomStringConvertible {
+    let exitCode: Int32
+    let stderr: String
+    let duration: TimeInterval
+
+    var lastStderrLine: String? {
+        stderr
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last(where: { !$0.isEmpty })
+    }
+
+    var description: String {
+        var text = "tart run exited with \(Self.exitLabel(exitCode)) after \(String(format: "%.1f", duration))s"
+        if let lastStderrLine {
+            text += ": \(lastStderrLine)"
+        }
+        return text
+    }
+
+    static func exitLabel(_ exitCode: Int32) -> String {
+        if exitCode > 128, exitCode < 160 {
+            return "exit code \(exitCode) (signal \(exitCode - 128))"
+        }
+        return "exit code \(exitCode)"
+    }
+}
+
+actor TartRunSession {
+    let name: String
+    private var exit: TartRunExit?
+    private var waiters: [UUID: CheckedContinuation<TartRunExit?, Never>] = [:]
+
+    init(name: String) {
+        self.name = name
+    }
+
+    var currentExit: TartRunExit? {
+        exit
+    }
+
+    func waitForExit() async -> TartRunExit? {
+        if let exit {
+            return exit
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                if let exit {
+                    continuation.resume(returning: exit)
+                } else if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                } else {
+                    waiters[id] = continuation
+                }
+            }
+        }, onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        })
+    }
+
+    func record(_ exit: TartRunExit) {
+        guard self.exit == nil else {
+            return
+        }
+        self.exit = exit
+        let pending = waiters
+        waiters = [:]
+        for continuation in pending.values {
+            continuation.resume(returning: exit)
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(returning: nil)
+    }
 }
 
 struct Tart: Sendable {
@@ -101,7 +196,8 @@ struct Tart: Sendable {
         _ = try await run(arguments: arguments, wait: true)
     }
 
-    func run(name: String, options: RunOptions = .default) async throws {
+    @discardableResult
+    func run(name: String, options: RunOptions = .default) async throws -> TartRunSession {
         var arguments = ["run", name]
         if options.noGraphics {
             arguments.append("--no-graphics")
@@ -119,7 +215,68 @@ struct Tart: Sendable {
             arguments.append("--dir")
             arguments.append(mount.runArgument)
         }
-        _ = try await run(arguments: arguments, wait: false)
+        logger.debug("tart \(arguments.joined(separator: " "))")
+        let logger = logger
+        let handle = try processRunner.start(
+            executable: "tart",
+            arguments: arguments,
+            environment: [:],
+            outputHandler: { stream, line in
+                guard !line.trimmingCharacters(in: .whitespaces).isEmpty else {
+                    return
+                }
+                let message = "tart run \(name) \(stream.rawValue): \(line)"
+                if stream == .stderr {
+                    logger.warning(message)
+                } else {
+                    logger.info(message)
+                }
+            }
+        )
+        let session = TartRunSession(name: name)
+        let startedAt = Date()
+        Task {
+            let exitCode: Int32
+            let stderr: String
+            do {
+                let result = try await handle.waitAsync()
+                exitCode = result.exitCode
+                stderr = result.stderr
+            } catch let ProcessRunnerError.failed(code, _, err, _) {
+                exitCode = code
+                stderr = err
+            } catch {
+                exitCode = -1
+                stderr = String(describing: error)
+            }
+            let exit = TartRunExit(exitCode: exitCode, stderr: stderr, duration: Date().timeIntervalSince(startedAt))
+            if exitCode == 0 {
+                logger.info("VM \(name): \(exit)")
+            } else {
+                logger.error("VM \(name): \(exit)")
+            }
+            await session.record(exit)
+        }
+        return session
+    }
+
+    func ip(name: String, wait: Int, unlessExited session: TartRunSession) async throws -> String {
+        try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await ip(name: name, wait: wait)
+            }
+            group.addTask {
+                guard let exit = await session.waitForExit() else {
+                    throw CancellationError()
+                }
+                throw TartError.runExited(name: name, exit: exit)
+            }
+            defer { group.cancelAll() }
+            guard let address = try await group.next() else {
+                throw CancellationError()
+            }
+            return address
+        }
     }
 
     func ip(name: String, wait: Int) async throws -> String {

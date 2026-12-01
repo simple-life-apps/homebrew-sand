@@ -17,7 +17,7 @@ final class SSHProcessRunner: ProcessRunning, @unchecked Sendable {
         return ProcessResult(stdout: "", stderr: "", exitCode: 0)
     }
 
-    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+    func start(executable: String, arguments: [String], environment: [String: String], outputHandler: ProcessOutputHandler?) throws -> ProcessHandle {
         startCalls.append(Call(executable: executable, arguments: arguments, wait: false, environment: environment))
         return ProcessHandle(
             waitAsync: { ProcessResult(stdout: "", stderr: "", exitCode: 0) },

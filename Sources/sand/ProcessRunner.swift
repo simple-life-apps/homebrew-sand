@@ -6,10 +6,106 @@ struct ProcessResult: Sendable {
     let exitCode: Int32
 }
 
+enum ProcessOutputStream: String, Sendable {
+    case stdout
+    case stderr
+}
+
+typealias ProcessOutputHandler = @Sendable (ProcessOutputStream, String) -> Void
+
+final class ProcessOutputCollector: @unchecked Sendable {
+    static let maxRetainedBytes = 4 * 1024 * 1024
+
+    private let stream: ProcessOutputStream
+    private let handler: ProcessOutputHandler?
+    private let lock = NSLock()
+    private let eof = DispatchSemaphore(value: 0)
+    private var data = Data()
+    private var partialLine = Data()
+    private var finished = false
+
+    init(pipe: Pipe, stream: ProcessOutputStream, handler: ProcessOutputHandler?) {
+        self.stream = stream
+        self.handler = handler
+        pipe.fileHandleForReading.readabilityHandler = { [self] fileHandle in
+            let chunk = fileHandle.availableData
+            if chunk.isEmpty {
+                fileHandle.readabilityHandler = nil
+                finish()
+            } else {
+                append(chunk)
+            }
+        }
+    }
+
+    func collected(timeout: TimeInterval) -> String {
+        if eof.wait(timeout: .now() + timeout) == .success {
+            eof.signal()
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        if data.count > Self.maxRetainedBytes {
+            data.removeFirst(data.count - Self.maxRetainedBytes)
+        }
+        var lines: [String] = []
+        if handler != nil {
+            partialLine.append(chunk)
+            while let newline = partialLine.firstIndex(of: UInt8(ascii: "\n")) {
+                lines.append(Self.decodeLine(partialLine[partialLine.startIndex..<newline]))
+                partialLine.removeSubrange(partialLine.startIndex...newline)
+            }
+        }
+        lock.unlock()
+        emit(lines)
+    }
+
+    private func finish() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        var lines: [String] = []
+        if handler != nil, !partialLine.isEmpty {
+            lines.append(Self.decodeLine(partialLine))
+            partialLine.removeAll()
+        }
+        lock.unlock()
+        emit(lines)
+        eof.signal()
+    }
+
+    private func emit(_ lines: [String]) {
+        guard let handler else {
+            return
+        }
+        for line in lines {
+            handler(stream, line)
+        }
+    }
+
+    private static func decodeLine(_ bytes: Data) -> String {
+        var line = String(decoding: bytes, as: UTF8.self)
+        if line.hasSuffix("\r") {
+            line.removeLast()
+        }
+        return line
+    }
+}
+
 actor ProcessHandle {
+    static let outputDrainTimeout: TimeInterval = 2
+
     private let process: Process?
-    private let stdoutPipe: Pipe?
-    private let stderrPipe: Pipe?
+    private let stdoutCollector: ProcessOutputCollector?
+    private let stderrCollector: ProcessOutputCollector?
     private let command: [String]?
     private let waitAsyncBlock: (() async throws -> ProcessResult)?
     private let terminateBlock: (() -> Void)?
@@ -17,10 +113,15 @@ actor ProcessHandle {
     private var waiters: [UUID: CheckedContinuation<ProcessResult, Error>] = [:]
     private var terminationHandlerInstalled = false
 
-    init(process: Process, stdoutPipe: Pipe, stderrPipe: Pipe, command: [String]) {
+    init(
+        process: Process,
+        stdoutCollector: ProcessOutputCollector,
+        stderrCollector: ProcessOutputCollector,
+        command: [String]
+    ) {
         self.process = process
-        self.stdoutPipe = stdoutPipe
-        self.stderrPipe = stderrPipe
+        self.stdoutCollector = stdoutCollector
+        self.stderrCollector = stderrCollector
         self.command = command
         self.waitAsyncBlock = nil
         self.terminateBlock = nil
@@ -31,8 +132,8 @@ actor ProcessHandle {
         terminate: @escaping () -> Void
     ) {
         self.process = nil
-        self.stdoutPipe = nil
-        self.stderrPipe = nil
+        self.stdoutCollector = nil
+        self.stderrCollector = nil
         self.command = nil
         self.waitAsyncBlock = waitAsync
         self.terminateBlock = terminate
@@ -81,20 +182,22 @@ actor ProcessHandle {
         process.terminate()
     }
 
+    static func exitCode(status: Int32, reason: Process.TerminationReason) -> Int32 {
+        reason == .uncaughtSignal ? 128 + status : status
+    }
+
     private func resolveResult() -> Result<ProcessResult, Error> {
         if let cachedResult {
             return cachedResult
         }
-        guard let process, let stdoutPipe, let stderrPipe, let command else {
+        guard let process, let stdoutCollector, let stderrCollector, let command else {
             let failure = Result<ProcessResult, Error>.failure(ProcessRunnerError.invalidCommand)
             cachedResult = failure
             return failure
         }
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
-        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
-        let exitCode = process.terminationStatus
+        let stdout = stdoutCollector.collected(timeout: Self.outputDrainTimeout)
+        let stderr = stderrCollector.collected(timeout: Self.outputDrainTimeout)
+        let exitCode = Self.exitCode(status: process.terminationStatus, reason: process.terminationReason)
         let result: Result<ProcessResult, Error>
         if exitCode != 0 {
             result = .failure(ProcessRunnerError.failed(exitCode: exitCode, stdout: stdout, stderr: stderr, command: command))
@@ -159,7 +262,12 @@ extension ProcessRunnerError: CustomStringConvertible {
 
 protocol ProcessRunning: Sendable {
     func run(executable: String, arguments: [String], environment: [String: String], wait: Bool) async throws -> ProcessResult?
-    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle
+    func start(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        outputHandler: ProcessOutputHandler?
+    ) throws -> ProcessHandle
 }
 
 extension ProcessRunning {
@@ -167,8 +275,8 @@ extension ProcessRunning {
         try await run(executable: executable, arguments: arguments, environment: [:], wait: wait)
     }
 
-    func start(executable: String, arguments: [String]) throws -> ProcessHandle {
-        try start(executable: executable, arguments: arguments, environment: [:])
+    func start(executable: String, arguments: [String], environment: [String: String] = [:]) throws -> ProcessHandle {
+        try start(executable: executable, arguments: arguments, environment: environment, outputHandler: nil)
     }
 }
 
@@ -181,7 +289,12 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
         return try await handle.waitAsync()
     }
 
-    func start(executable: String, arguments: [String], environment: [String: String]) throws -> ProcessHandle {
+    func start(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        outputHandler: ProcessOutputHandler?
+    ) throws -> ProcessHandle {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         let command = [executable] + arguments
@@ -193,7 +306,14 @@ struct SystemProcessRunner: ProcessRunning, Sendable {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        let stdoutCollector = ProcessOutputCollector(pipe: stdoutPipe, stream: .stdout, handler: outputHandler)
+        let stderrCollector = ProcessOutputCollector(pipe: stderrPipe, stream: .stderr, handler: outputHandler)
         try process.run()
-        return ProcessHandle(process: process, stdoutPipe: stdoutPipe, stderrPipe: stderrPipe, command: command)
+        return ProcessHandle(
+            process: process,
+            stdoutCollector: stdoutCollector,
+            stderrCollector: stderrCollector,
+            command: command
+        )
     }
 }
