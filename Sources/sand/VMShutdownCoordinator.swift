@@ -2,7 +2,7 @@ import Foundation
 
 actor VMShutdownCoordinator {
     private var activeName: String?
-    private var cleanupStarted = false
+    private var cleanupTask: Task<Void, Never>?
     private var deregister: (@Sendable () async -> Void)?
     private let destroyer: VMDestroyer
     private let logger: Logger
@@ -14,7 +14,7 @@ actor VMShutdownCoordinator {
 
     func activate(name: String) {
         activeName = name
-        cleanupStarted = false
+        cleanupTask = nil
         deregister = nil
         logger.info("shutdown coordinator activated for VM \(name)")
     }
@@ -25,21 +25,23 @@ actor VMShutdownCoordinator {
 
     func cleanup(reason: String? = nil) async {
         let reasonLabel = reason ?? "unspecified"
-        guard !cleanupStarted, let name = activeName else {
-            if cleanupStarted {
-                logger.debug("cleanup skipped: already started (reason: \(reasonLabel))")
-            } else {
-                logger.debug("cleanup skipped: no active VM (reason: \(reasonLabel))")
-            }
+        if let cleanupTask {
+            logger.debug("cleanup already started; waiting for it (reason: \(reasonLabel))")
+            await cleanupTask.value
             return
         }
-        cleanupStarted = true
-        logger.info("cleanup start for VM \(name) (reason: \(reasonLabel))")
-        try? await destroyer.destroy(name: name)
-        if let deregister {
-            await deregister()
+        guard let name = activeName else {
+            logger.debug("cleanup skipped: no active VM (reason: \(reasonLabel))")
+            return
         }
+        logger.info("cleanup start for VM \(name) (reason: \(reasonLabel))")
+        let task = Task { [destroyer, deregister] in
+            try? await destroyer.destroy(name: name)
+            await deregister?()
+        }
+        cleanupTask = task
         deregister = nil
+        await task.value
         logger.info("cleanup complete for VM \(name)")
         activeName = nil
     }
