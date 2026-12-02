@@ -1,7 +1,23 @@
 import CryptoKit
 import Foundation
 
+private actor RunnerAssetDownloads {
+    private var inFlight: [String: Task<Void, Error>] = [:]
+
+    func run(key: String, _ work: @escaping @Sendable () async throws -> Void) async throws {
+        if let task = inFlight[key] {
+            return try await task.value
+        }
+        let task = Task { try await work() }
+        inFlight[key] = task
+        defer { inFlight[key] = nil }
+        try await task.value
+    }
+}
+
 struct RunnerCacheManager: Sendable {
+    private static let downloads = RunnerAssetDownloads()
+
     enum CacheError: Error {
         case downloadFailed(url: String, status: Int?)
         case digestMismatch(asset: String, expected: String, actual: String)
@@ -30,18 +46,35 @@ struct RunnerCacheManager: Sendable {
     func verifiedAsset(assetName: String, version: String, expectedDigest: String) async throws -> String {
         let directory = try workingDirectory()
         let assetPath = (directory as NSString).appendingPathComponent(assetName)
+        try await Self.downloads.run(key: assetPath) { [self] in
+            try await ensureVerified(
+                assetName: assetName,
+                version: version,
+                expectedDigest: expectedDigest,
+                directory: directory,
+                assetPath: assetPath
+            )
+        }
+        return assetPath
+    }
+
+    private func ensureVerified(
+        assetName: String,
+        version: String,
+        expectedDigest: String,
+        directory: String,
+        assetPath: String
+    ) async throws {
         let sidecarPath = assetPath + ".sha256"
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: assetPath) {
-            if Self.readSidecar(at: sidecarPath) == expectedDigest,
-               let actual = try? Self.sha256Hex(ofFileAt: assetPath),
-               actual == expectedDigest {
+        if FileManager.default.fileExists(atPath: assetPath) {
+            if (try? Self.sha256Hex(ofFileAt: assetPath)) == expectedDigest {
+                if Self.readSidecar(at: sidecarPath) != expectedDigest {
+                    try expectedDigest.write(toFile: sidecarPath, atomically: true, encoding: .utf8)
+                }
                 logger.info("runner cache hit: \(assetPath)")
-                return assetPath
+                return
             }
-            logger.warning("runner cache entry failed verification, removing: \(assetPath)")
-            try? fileManager.removeItem(atPath: assetPath)
-            try? fileManager.removeItem(atPath: sidecarPath)
+            logger.warning("runner cache entry failed verification, replacing: \(assetPath)")
         }
         var lastError: Error = CacheError.downloadFailed(url: downloadBaseURL.absoluteString, status: nil)
         for attempt in 1...2 {
@@ -50,13 +83,14 @@ struct RunnerCacheManager: Sendable {
                     assetName: assetName,
                     version: version,
                     expectedDigest: expectedDigest,
+                    directory: directory,
                     assetPath: assetPath,
                     sidecarPath: sidecarPath
                 )
                 if cacheDirectory != nil {
                     prune(directory: directory, keeping: version)
                 }
-                return assetPath
+                return
             } catch {
                 lastError = error
                 logger.warning("runner download attempt \(attempt) failed: \(String(describing: error))")
@@ -126,6 +160,7 @@ struct RunnerCacheManager: Sendable {
         assetName: String,
         version: String,
         expectedDigest: String,
+        directory: String,
         assetPath: String,
         sidecarPath: String
     ) async throws {
@@ -134,14 +169,19 @@ struct RunnerCacheManager: Sendable {
             .appendingPathComponent(assetName)
         logger.info("runner download: \(url.absoluteString)")
         let tempURL = try await fetch(from: url)
+        let fileManager = FileManager.default
+        defer { try? fileManager.removeItem(at: tempURL) }
         let actual = try Self.sha256Hex(ofFileAt: tempURL.path)
         guard actual == expectedDigest else {
-            try? FileManager.default.removeItem(at: tempURL)
             throw CacheError.digestMismatch(asset: assetName, expected: expectedDigest, actual: actual)
         }
-        let fileManager = FileManager.default
-        try? fileManager.removeItem(atPath: assetPath)
-        try fileManager.moveItem(atPath: tempURL.path, toPath: assetPath)
+        let stagingPath = (directory as NSString).appendingPathComponent(".\(assetName).\(UUID().uuidString)")
+        try fileManager.moveItem(atPath: tempURL.path, toPath: stagingPath)
+        guard rename(stagingPath, assetPath) == 0 else {
+            let code = errno
+            try? fileManager.removeItem(atPath: stagingPath)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
         try actual.write(toFile: sidecarPath, atomically: true, encoding: .utf8)
         logger.info("runner cache populated: \(assetPath)")
     }

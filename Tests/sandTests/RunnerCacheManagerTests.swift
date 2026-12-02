@@ -67,6 +67,52 @@ import Testing
         #expect(sidecar == digest)
     }
 
+    @Test func verifiedFileWithoutSidecarIsKeptAndSidecarRestored() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let asset = "actions-runner-osx-arm64-2.331.0.tar.gz"
+        let digest = sha256("genuine")
+        _ = try writeAsset(dir: cacheDir, name: asset, content: "genuine", sidecar: nil)
+        let manager = RunnerCacheManager(
+            cacheDirectory: cacheDir.path,
+            logger: testLogger(),
+            downloadBaseURL: URL(fileURLWithPath: "/nonexistent")
+        )
+        let path = try await manager.verifiedAsset(assetName: asset, version: "2.331.0", expectedDigest: digest)
+        let sidecar = try String(contentsOfFile: path + ".sha256", encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(sidecar == digest)
+    }
+
+    @Test func concurrentRunnersShareOneVerifiedFile() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+        let asset = "actions-runner-osx-arm64-2.331.0.tar.gz"
+        let content = String(repeating: "genuine", count: 2_000_000)
+        let source = try makeReleaseSource(version: "2.331.0", assetName: asset, content: content)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let digest = sha256(content)
+        let logPath = cacheDir.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).log").path
+        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        let logger = Logger(label: "test", minimumLevel: .info, sink: try LogFileSink(path: logPath))
+        let paths = try await withThrowingTaskGroup(of: String.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    let manager = RunnerCacheManager(cacheDirectory: cacheDir.path, logger: logger, downloadBaseURL: source)
+                    let path = try await manager.verifiedAsset(assetName: asset, version: "2.331.0", expectedDigest: digest)
+                    #expect(try RunnerCacheManager.sha256Hex(ofFileAt: path) == digest)
+                    return path
+                }
+            }
+            return try await group.reduce(into: [String]()) { $0.append($1) }
+        }
+        #expect(Set(paths) == [cacheDir.appendingPathComponent(asset).path])
+        let entries = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        #expect(Set(entries) == [asset, asset + ".sha256"])
+        let downloads = try String(contentsOfFile: logPath, encoding: .utf8).components(separatedBy: "runner download:").count - 1
+        #expect(downloads == 1)
+    }
+
     @Test func sidecarMismatchTriggersRedownload() async throws {
         let cacheDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: cacheDir) }
