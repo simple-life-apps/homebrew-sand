@@ -24,10 +24,17 @@ struct Run: AsyncParsableCommand {
         let logSink = try logLevel.makeLogFileSink()
         let logger = Logger(label: "sand", minimumLevel: level, sink: logSink)
         logger.info("=== sand run start ===")
+        logger.info("sand version: \(SandVersion.current)")
         let requiredDependencies = dryRun ? ["tart"] : ["tart", "ssh", "scp"]
         let missing = DependencyChecker.missingCommands(requiredDependencies)
         if !missing.isEmpty {
             throw ValidationError("Missing required dependencies in PATH: \(missing.joined(separator: ", ")). Install them and re-run.")
+        }
+        do {
+            let tartVersion = try await Tart(processRunner: SystemProcessRunner(), logger: logger).version()
+            logger.info("tart version: \(tartVersion.isEmpty ? "unknown" : tartVersion)")
+        } catch {
+            logger.warning("tart version unavailable: \(String(describing: error))")
         }
         let config = try Config.load(path: config)
         let validator = ConfigValidator()

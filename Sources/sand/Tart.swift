@@ -151,6 +151,11 @@ struct Tart: Sendable {
         self.logger = logger
     }
 
+    func version() async throws -> String {
+        let result = try await run(arguments: ["--version"], wait: true)
+        return (result?.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func prepare(source: String) async throws {
         if try await hasOCI(source: source) {
             return
