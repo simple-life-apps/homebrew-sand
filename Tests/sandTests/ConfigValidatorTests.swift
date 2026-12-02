@@ -273,6 +273,31 @@ final class ConfigValidatorTests: XCTestCase {
         let config = Config(runners: runners)
         let issues = ConfigValidator().validate(config)
         XCTAssertTrue(issues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
+        let caseIssues = ConfigValidator().validate(Config(runners: [
+            Config.RunnerConfig(name: "Same", vm: vm, provisioner: provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil),
+            Config.RunnerConfig(name: "same", vm: vm, provisioner: provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
+        ]))
+        XCTAssertTrue(caseIssues.contains(ConfigValidationIssue(severity: .error, message: "runner name must be unique: same.")))
+    }
+
+    func testRunnerNamedLikeAnyLocalSourceIsRejected() {
+        func vm(_ source: Config.VMSource) -> Config.VM {
+            Config.VM(source: source, hardware: nil, mounts: [], cache: nil, run: .default, diskSizeGb: nil, ssh: .standard)
+        }
+        let localVM = vm(Config.VMSource(type: .local, image: nil, path: Config.tartVMsDirectory + "/golden"))
+        let ociVM = vm(Config.VMSource(type: .oci, image: "ghcr.io/acme/vm:latest", path: nil))
+        let provisioner = Config.Provisioner(type: .script, script: .init(run: "echo hi"), github: nil)
+        func runner(_ name: String, _ vm: Config.VM) -> Config.RunnerConfig {
+            Config.RunnerConfig(name: name, vm: vm, provisioner: provisioner, preRun: nil, postRun: nil, stopAfter: nil, healthCheck: nil)
+        }
+        func issues(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
+            ConfigValidator().validate(Config(runners: runners)).filter { $0.message.contains("must differ from every local") }
+        }
+        let message = "runner name must differ from every local vm.source.path VM name."
+        XCTAssertEqual(issues([runner("golden", localVM)]), [.init(severity: .error, message: "runner golden: \(message)")])
+        XCTAssertEqual(issues([runner("golden", ociVM), runner("runner-2", localVM)]), [.init(severity: .error, message: "runner golden: \(message)")])
+        XCTAssertEqual(issues([runner("Golden", ociVM), runner("runner-2", localVM)]), [.init(severity: .error, message: "runner Golden: \(message)")])
+        XCTAssertEqual(issues([runner("runner-1", localVM), runner("runner-2", ociVM)]), [])
     }
 
     func testRunnerCacheValidation() throws {

@@ -58,6 +58,8 @@ struct Runner: Sendable {
             for _ in 0..<stopAfter {
                 do {
                     try await runOnce()
+                } catch where error is CancellationError || Task.isCancelled {
+                    throw CancellationError()
                 } catch {
                     logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
                     throw error
@@ -66,11 +68,14 @@ struct Runner: Sendable {
             return
         }
         while true {
+            try Task.checkCancellation()
             do {
                 try await runOnce()
+            } catch where error is CancellationError || Task.isCancelled {
+                throw CancellationError()
             } catch {
-                logger.error("runOnce failed (vm=\(vmName)): \(String(describing: error))")
-                throw error
+                _ = await handleStageFailure(error, stage: "runOnce", monitorState: nil)
+                await shutdownCoordinator.cleanup(reason: "runOnce failed")
             }
         }
     }
@@ -78,7 +83,7 @@ struct Runner: Sendable {
     private func runOnce() async throws {
         let stopAfterLabel = config.stopAfter.map(String.init) ?? "nil"
         logger.debug("runOnce start (vm=\(vmName), stopAfter=\(stopAfterLabel))")
-        await applyRestartBackoffIfNeeded()
+        try await applyRestartBackoffIfNeeded()
         let name = vmName
         let vm = config.vm
         let provisionerConfig = config.provisioner
@@ -100,6 +105,13 @@ struct Runner: Sendable {
         } catch {
             logger.warning("preflight cleanup failed: \(String(describing: error))")
         }
+        let directoryMounts = try buildDirectoryMounts(vm: vm)
+        do {
+            try await tart.delete(name: name)
+            logger.warning("deleted leftover VM \(name)")
+        } catch {
+            logger.debug("delete leftover VM \(name) skipped: \(String(describing: error))")
+        }
         logger.info("clone VM \(name) from \(source)")
         do {
             try await tart.clone(source: source, name: name)
@@ -118,7 +130,6 @@ struct Runner: Sendable {
         if runnerCacheHostPath == nil, config.provisioner.type == .github {
             logger.info("runner cache persistence disabled; downloading and verifying the runner on every boot")
         }
-        let directoryMounts = try buildDirectoryMounts(vm: vm)
         let runOptions = Tart.RunOptions(
             directoryMounts: directoryMounts,
             noAudio: vm.hardware?.audio == false,
@@ -948,7 +959,7 @@ struct Runner: Sendable {
         }
     }
 
-    private func applyRestartBackoffIfNeeded() async {
+    private func applyRestartBackoffIfNeeded() async throws {
         let (delay, reason) = await restartBackoff.takePending()
         guard delay > 0 else {
             logger.debug("restart backoff: none pending")
@@ -964,11 +975,7 @@ struct Runner: Sendable {
         } else {
             logger.warning("restart backoff \(delay)s")
         }
-        do {
-            try await Task.sleep(nanoseconds: nanos(from: delay))
-        } catch {
-            return
-        }
+        try await Task.sleep(nanoseconds: nanos(from: delay))
     }
 
     private func logLines(logger: Logger, _ text: String, level: LogLevel) {

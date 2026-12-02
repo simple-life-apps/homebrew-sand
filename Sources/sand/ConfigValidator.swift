@@ -24,16 +24,20 @@ final class ConfigValidator {
     private func validateRunners(_ runners: [Config.RunnerConfig]) -> [ConfigValidationIssue] {
         var issues: [ConfigValidationIssue] = []
         var seenNames = Set<String>()
+        let localSourceNames = Set(runners.compactMap { runner -> String? in
+            guard runner.vm.source.type == .local, let path = runner.vm.source.path else {
+                return nil
+            }
+            return Config.localVMName(Config.expandPath(stripFilePrefix(path)))?.lowercased()
+        })
 
         for runner in runners {
             let trimmedName = runner.name.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = trimmedName.isEmpty ? "runner <unnamed>" : "runner \(trimmedName)"
             if trimmedName.isEmpty {
                 issues.append(.init(severity: .error, message: "runner name must not be empty."))
-            } else if seenNames.contains(trimmedName) {
+            } else if !seenNames.insert(trimmedName.lowercased()).inserted {
                 issues.append(.init(severity: .error, message: "runner name must be unique: \(trimmedName)."))
-            } else {
-                seenNames.insert(trimmedName)
             }
             if let stopAfter = runner.stopAfter, stopAfter <= 0 {
                 issues.append(.init(
@@ -47,6 +51,9 @@ final class ConfigValidator {
             }
             if let postRun = runner.postRun, postRun.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 runnerIssues.append(.init(severity: .error, message: "postRun must not be empty when provided."))
+            }
+            if localSourceNames.contains(runner.name.lowercased()) {
+                runnerIssues.append(.init(severity: .error, message: "runner name must differ from every local vm.source.path VM name."))
             }
             validateVM(runner.vm, issues: &runnerIssues)
             validateProvisioner(runner.provisioner, issues: &runnerIssues)
