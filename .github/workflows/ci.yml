@@ -8,17 +8,12 @@ concurrency:
 jobs:
   test:
     runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - run: swift test
-  brew:
-    runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - uses: actions/checkout@v7
+      - run: swift test
       - run: echo "HOMEBREW_SWIFT=$(xcrun --find swift)" >> "$GITHUB_ENV"
       - run: |
           git switch -c ci-under-test
