@@ -11,6 +11,20 @@ private actor RecycleRecorder {
     }
 }
 
+private final class VirtualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant = ContinuousClock.now
+
+    func now() -> ContinuousClock.Instant {
+        lock.withLock { instant }
+    }
+
+    func sleep(_ duration: Duration) async throws {
+        try Task.checkCancellation()
+        lock.withLock { instant = instant.advanced(by: duration) }
+    }
+}
+
 @Suite(.timeLimit(.minutes(1)))
 struct OfflineMonitorTests {
     @Test func signalClassification() {
@@ -156,13 +170,16 @@ struct OfflineMonitorTests {
 
     @Test func missingCauseWinsWhenTimerAndStreakTripOnTheSamePoll() async {
         let recorder = RecycleRecorder()
+        let clock = VirtualClock()
         let monitor = OfflineMonitor(
             runnerName: "r-1",
             threshold: .milliseconds(200),
             pollInterval: .milliseconds(100),
             poll: { .notRegistered },
             onRecycle: { await recorder.record($0, $1) },
-            logger: Logger(label: "test", minimumLevel: .error, sink: nil)
+            logger: Logger(label: "test", minimumLevel: .error, sink: nil),
+            now: clock.now,
+            sleep: clock.sleep
         )
         await monitor.run()
         let events = await recorder.events

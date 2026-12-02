@@ -13,6 +13,8 @@ struct OfflineMonitor: Sendable {
     let poll: @Sendable () async throws -> GitHubService.RunnerLookup
     let onRecycle: @Sendable (RecycleCause, String) async -> Void
     let logger: Logger
+    var now: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     static func classify(_ lookup: GitHubService.RunnerLookup) -> (signal: OfflineTimer.Signal, freezeReason: String?) {
         switch lookup {
@@ -92,7 +94,6 @@ struct OfflineMonitor: Sendable {
     }
 
     func run() async {
-        let clock = ContinuousClock()
         var timer = OfflineTimer(threshold: threshold)
         var offlineRun = false
         var consecutivePollFailures = 0
@@ -106,7 +107,7 @@ struct OfflineMonitor: Sendable {
                 let (classifiedSignal, freezeReason) = Self.classify(lookup)
                 signal = classifiedSignal
                 missingStreak = lookup == .notRegistered ? missingStreak + 1 : 0
-                if let event = freeze.observe(reason: freezeReason, now: clock.now) {
+                if let event = freeze.observe(reason: freezeReason, now: now()) {
                     log(event)
                 }
                 consecutivePollFailures = 0
@@ -127,7 +128,7 @@ struct OfflineMonitor: Sendable {
                 break
             }
             let accumulatedBeforeObservation = timer.accumulatedOffline
-            let verdict = timer.observe(signal, at: clock.now)
+            let verdict = timer.observe(signal, at: now())
             switch signal {
             case .offline where !offlineRun:
                 offlineRun = true
@@ -152,7 +153,7 @@ struct OfflineMonitor: Sendable {
                 return
             }
             do {
-                try await Task.sleep(for: pollInterval)
+                try await sleep(pollInterval)
             } catch {
                 break
             }
