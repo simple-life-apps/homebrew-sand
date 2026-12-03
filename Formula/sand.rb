@@ -1,8 +1,8 @@
 class Sand < Formula
   desc "Run ephemeral macOS VMs via Tart and provision inside each VM"
   homepage "https://github.com/simple-life-apps/homebrew-sand"
-  url "https://github.com/simple-life-apps/homebrew-sand/archive/refs/tags/v1.5.2.tar.gz"
-  sha256 "3fa14d8251b3cfe26976e45d0b4da381d4d1bfeb5efd5486906136f3d89e69b4"
+  url "https://github.com/simple-life-apps/homebrew-sand/archive/refs/tags/v1.5.3.tar.gz"
+  sha256 "3b423cf4f95094d2cc90ec02ef8d348ad058c6802076614092f944e613015617"
   head "https://github.com/simple-life-apps/homebrew-sand.git", branch: "main"
 
   depends_on "openai/tools/tart"
